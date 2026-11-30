@@ -40,14 +40,13 @@ This should return `cgroup2fs`. If it returns `tmpfs`, you're still using cgroup
 FAQ
 ---
 #### What Operating Systems are supported?
-##### Linux with cgroup support
-##### OSX
-- only recommended for testing/developing at the moment
-- the OSX version is available on branch `osx`
+Linux alone, as under Requirements. A macOS backend was written and is on no branch.
 
 #### How does it work?
 It creates a sandbox in /tmp
-Forks a child which will execute that command later.
+Forks a child into namespaces of its own, which builds the jail and then starts the command in it as a second process.
+That first process only waits for the command: a process namespace's first one is shielded from its own signals, so run as the first, a command's abort() or alarm() would do nothing. It is root's, hidden from the command in /proc, and everything the command left running ends with it.
+A command whose stdout is a fifo starts with SIGPIPE ignored, so the other side of an interactive run leaving first fails its writes instead of killing it.
 Puts the child into a cgroup, limits it's permissions (like limiting the maximum number of processes which can be spawned from it, limiting max-file size, stack size)
 Mounts selected linux core folders like /bin into it read-only, and gives it a /dev and a /tmp of its own.
 Carries the command's stdout and stderr through pipes into their files itself, so what it prints is never counted as its memory.
@@ -60,11 +59,10 @@ Changes the root of the binary into that sandbox folder.
 Runs the command from the forked child.
 All this time, the main process watches over the boxed process so it doesn't exceed the time-limit.
 If it does exceed the time limit, the forked process is killed.
-In case it reaches the memory limit, it just cannot alloc more memory. The memory part is limited by the cgroup.
+Past its memory limit, which the cgroup holds, it is killed as well, by the kernel or by that watch, and reads as killed by SIGKILL either way.
 
 #### Can it be used as a library?
-Yes, at the moment it's recommended to fork before using it, since it changes some signal handlers, if that's a problem.
-Beside that, it should work as expected. (never tested, it will be integrated into [tumbletest](https://github.com/establishment/tumbletest))
+Never tested. It installs no signal handlers, but it changes directory, sets the umask and ends the process on any error of its own, so fork before using it.
 
 Examples
 --------

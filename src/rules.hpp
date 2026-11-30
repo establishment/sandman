@@ -119,7 +119,8 @@ class Rules {
 
                 if (rule.flags & FLAG_FS) {
                     Msg("Mounting %s on %s (flags %lx)\n", rule.localPath.c_str(), rule.boxPath.c_str(), mountFlags);
-                    if (mount("none", rootInBox.c_str(), rule.localPath.c_str(), mountFlags, "") < 0) {
+                    /// Of proc, the one such filesystem, a user sees only its own processes: not the root one a jail starts with
+                    if (mount("none", rootInBox.c_str(), rule.localPath.c_str(), mountFlags, "hidepid=2") < 0) {
                         Die("%s: %m", Base::StrCat("Cannot mount ", rule.localPath, " on ", rule.boxPath).c_str());
                     }
                 } else {

@@ -59,6 +59,13 @@ struct Relay {
     unsigned long long bytes = 0;
 };
 
+/// What the box tells its keeper, on a page both sides share
+struct BoxReport {
+    struct timespec execClock;  /// noted right before the exec, since on one CPU the keeper may not run for a while after it
+    int programStatus;          /// as waitpid gave it to the jail's first process
+    bool programEnded;
+};
+
 /// Die in the box sends its whole log entry, of which the message, with its quotes escaped, is what the result can use
 string dieEntryMessage(const string& entry) {
     const string key = "{\"message\":\"";
@@ -85,11 +92,11 @@ class ProcessKeeper {
     static const unsigned long long kDrainBudget = 8 << 20;  /// output moved per check of the limits
 
     ProcessConfig config;
-    int processPid;
+    int processPid;  /// the jail's first process, which outlives the program only to report its end
     int pidFd;      /// readable once the process is gone, so a poll sees its end at once
     int errorPipe;  /// the box's Die writes here; close-on-exec, so it hangs up when the program starts
     Relay* relays;  /// stdout and stderr, where they go to files
-    struct timespec* execClock;  /// written by the box right before the exec, on a page both sides share
+    BoxReport* report;
 
     /// The wall clock, from the exec of the program; monotonic, so a clock step can't shorten or lengthen a run
     struct timespec wallStart;
@@ -97,8 +104,8 @@ class ProcessKeeper {
     RunStats stats;
     string childError;  /// what Die in the box sent, verbatim, for the log
 
-    ProcessKeeper(const ProcessConfig& config, int processPid, int pidFd, int errorPipe, Relay* relays, struct timespec* execClock)
-            : config(config), processPid(processPid), pidFd(pidFd), errorPipe(errorPipe), relays(relays), execClock(execClock) {}
+    ProcessKeeper(const ProcessConfig& config, int processPid, int pidFd, int errorPipe, Relay* relays, BoxReport* report)
+            : config(config), processPid(processPid), pidFd(pidFd), errorPipe(errorPipe), relays(relays), report(report) {}
 
     void startWallClock() {
         clock_gettime(CLOCK_MONOTONIC, &wallStart);
@@ -136,11 +143,15 @@ class ProcessKeeper {
         return RunStats::OK;
     }
 
-    /// The program is its PID namespace's init, and the kernel kills the whole namespace with it
+    /// The jail's first process is its PID namespace's init, and the kernel kills the whole namespace with it
     void killProcess(RunStats::ResultCode reason) {
         killByFd(pidFd);
         stats.processWasKilled = true;
         stats.resultCode = reason;
+        /// A program over its memory reads as killed by SIGKILL, whether the kernel or this check got to it first
+        if (reason == RunStats::MEMORY_LIMIT_EXCEEDED) {
+            stats.terminalSignal = SIGKILL;
+        }
     }
 
     /// Moves what the pipe holds into the file, a bounded amount per call so a program that never stops printing
@@ -202,8 +213,8 @@ class ProcessKeeper {
             /// The pipe hanging up is the exec, whose moment the box noted itself; a message on it is a Die, which exits right after
             if (fds[0].revents) {
                 programStarted = true;
-                if (execClock->tv_sec) {
-                    wallStart = *execClock;
+                if (report->execClock.tv_sec) {
+                    wallStart = report->execClock;
                 } else {
                     startWallClock();
                 }
@@ -237,14 +248,14 @@ class ProcessKeeper {
             }
         }
 
-        int status;
-        while (waitpid(processPid, &status, 0) < 0) {
+        int jailStatus;
+        while (waitpid(processPid, &jailStatus, 0) < 0) {
             if (errno != EINTR) {
                 Die("waitpid: %m");
             }
         }
 
-        /// Every writer is dead with the program (its PID namespace goes with it), so the pipes drain to their end
+        /// Every writer is dead with the jail (its PID namespace goes with it), so the pipes drain to their end
         bool overflowed = false;
         for (int i = 0; i < 2; i += 1) {
             overflowed |= !drain(relays[i], ~0ull);
@@ -266,6 +277,12 @@ class ProcessKeeper {
             stats.resultCode = RunStats::OUTPUT_LIMIT_EXCEEDED;
             return stats;
         }
+        if (!report->programEnded) {
+            stats.resultCode = RunStats::INTERNAL_ERROR;
+            stats.internalMessage = Base::StrCat("The jail ended with wait status ", jailStatus, " before its program did");
+            return stats;
+        }
+        int status = report->programStatus;
         Msg("ProcessStatus:%d\n", status);
         if (WIFEXITED(status)) {
             stats.exitCode = WEXITSTATUS(status);
@@ -279,7 +296,7 @@ class ProcessKeeper {
                 stats.internalMessage = Base::StrCat("The jail's setup died with signal ", stats.terminalSignal);
             }
         } else {
-            Die("waitpid: unknown status %x, giving up!", status);
+            Die("Unknown wait status %x of the program, giving up!", status);
         }
 
         RunStats::ResultCode code = checkLimits();
@@ -290,15 +307,15 @@ class ProcessKeeper {
     }
 };
 
-/// The box's side: the jail is built as root, then the program takes its place
+/// The box's side: the jail's first process builds it as root, then starts the program in it and waits for its end
 class ProcessInitialiser {
   public:
     static int ASyncStart(void*);
 
     ProcessInitialiser(const ProcessConfig& config, int uid, int gid, int errorPipes[2], int cgroupProcsFd, Relay* relays,
-                       struct timespec* execClock)
+                       BoxReport* report)
             : config(config), uid(uid), gid(gid), errorPipe(errorPipes[1]), keeperPipe(errorPipes[0]),
-              cgroupProcsFd(cgroupProcsFd), stdoutFd(relays[0].pipeWrite), stderrFd(relays[1].pipeWrite), execClock(execClock) {}
+              cgroupProcsFd(cgroupProcsFd), stdoutFd(relays[0].pipeWrite), stderrFd(relays[1].pipeWrite), report(report) {}
 
     ProcessConfig config;
     int uid;
@@ -308,9 +325,9 @@ class ProcessInitialiser {
     int cgroupProcsFd;
     int stdoutFd;  /// the keeper's relay for stdout, or -1 to open the redirect here
     int stderrFd;
-    struct timespec* execClock;  /// where the keeper reads the program's start from
+    BoxReport* report;
 
-    /// Dies with its keeper, which alone enforces the limits; a uid change clears it, so it is set again after
+    /// Dies with its keeper, which alone enforces the limits, and the jail's other processes die with it
     void dieWithKeeper() {
         if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0) {
             Die("prctl: %m");
@@ -354,9 +371,27 @@ class ProcessInitialiser {
         if (syscall(SYS_close_range, 3, ~0U, CLOSE_RANGE_CLOEXEC) < 0) {
             Die("close_range: %m");
         }
-        clock_gettime(CLOCK_MONOTONIC, execClock);
+        clock_gettime(CLOCK_MONOTONIC, &report->execClock);
         execvp(argv[0], argv);
         Die("execvp(%s): %m", argv[0]);
+    }
+
+    /// Holding none of the program's files, so their other ends see it go, and ending with it, which ends what it left running
+    void waitForProgram(pid_t programPid) {
+        if (syscall(SYS_close_range, 0, ~0U, 0) < 0) {
+            Die("close_range: %m");
+        }
+        int status;
+        /// Whatever the program orphans is this process's to reap as well
+        for (pid_t pid = 0; pid != programPid;) {
+            pid = waitpid(-1, &status, 0);
+            if (pid < 0 && errno != EINTR) {
+                _exit(1);
+            }
+        }
+        report->programStatus = status;
+        report->programEnded = true;
+        _exit(0);
     }
 
     /// Refused: user namespaces (they hand out capabilities), kernel subsystems no solution needs, keys and vsock, which reach
@@ -419,7 +454,6 @@ class ProcessInitialiser {
         if (setresuid(uid, uid, uid) < 0) {
             Die("setresuid: %m");
         }
-        dieWithKeeper();
         /// A session of its own, so the program has no controlling terminal to reach
         if (setsid() < 0) {
             Die("setsid: %m");
@@ -533,6 +567,8 @@ class ProcessInitialiser {
                 }
             } else if (config.redirectStdout.size()) {
                 openRedirect(config.redirectStdout, O_WRONLY | O_CREAT | O_TRUNC, 0666, 1);
+                /// A fifo's reader is another jail's program, whose leaving first must not kill this one mid-write; ignoring outlasts the exec
+                signal(SIGPIPE, SIG_IGN);
             }
         };
 
@@ -585,7 +621,15 @@ int ProcessInitialiser::ASyncStart(void* args) {
     ProcessInitialiser* initialiser = (ProcessInitialiser*)args;
     initialiser->dieWithKeeper();
     initialiser->setupSystem();
-    initialiser->execProgram();
+    /// Not as the PID namespace's first process, which the kernel shields from its own signals: abort() would do nothing
+    pid_t programPid = fork();
+    if (programPid < 0) {
+        Die("fork: %m");
+    }
+    if (programPid == 0) {
+        initialiser->execProgram();
+    }
+    initialiser->waitForProgram(programPid);
     return 0;
 }
 
@@ -751,16 +795,14 @@ class Jailer {
         Relay relays[2] = {openRelay(boxFd, config.redirectStdout), openRelay(boxFd, config.redirectStderr)};
         close(boxFd);
 
-        /// The exec's moment is the box's to note, since on one CPU the keeper may not run for a while after it
-        struct timespec* execClock = (struct timespec*)mmap(NULL, sizeof(*execClock), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-        if (execClock == MAP_FAILED) {
+        BoxReport* report = (BoxReport*)mmap(NULL, sizeof(*report), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (report == MAP_FAILED) {
             Die("mmap: %m");
         }
 
         /// The box is a copy of this process, so its stack can be anywhere of ours
         static char boxStack[1 << 20];
-        ProcessInitialiser initialiser(config, uid, gid, errorPipes, cgroupProcsFd, relays, execClock);
-        /// TODO: the program is its PID namespace's init, which drops signals it raises itself, so abort() ends as SIGSEGV
+        ProcessInitialiser initialiser(config, uid, gid, errorPipes, cgroupProcsFd, relays, report);
         int processPid = clone(ProcessInitialiser::ASyncStart, boxStack + sizeof(boxStack),
                                SIGCHLD | CLONE_NEWIPC | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWPID, &initialiser);
         if (processPid < 0) {
@@ -779,7 +821,7 @@ class Jailer {
         }
 
         Msg("Start waiting for process\n");
-        ProcessKeeper keeper(config, processPid, pidFd, errorPipes[0], relays, execClock);
+        ProcessKeeper keeper(config, processPid, pidFd, errorPipes[0], relays, report);
         RunStats finalStats = keeper.run();
         PrintStats(finalStats);
         Base::DieExitFunction = nullptr;
